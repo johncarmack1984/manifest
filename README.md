@@ -149,7 +149,7 @@ Deploy the role into each member account (once per account, with that account's 
 ```sh
 AWS_PROFILE=<member-profile> MANIFEST_PAYER_ACCOUNT=<payer-account-id> just member-deploy
 ```
-The role grants only read-only Resource Explorer + `acm:DescribeCertificate`, and trusts the payer account (the actual caller is gated by the Lambda's narrow `sts:AssumeRole` grant). Each member account must have Resource Explorer enabled (an index + default view) in the regions you want covered. Accounts that can't be reached (role not yet deployed, or no Resource Explorer) show as a "not inventoried" banner rather than silently vanishing. Set `MANIFEST_MEMBER_ROLE=""` to disable and inventory only the dashboard's own account.
+The role grants only read-only Resource Explorer search plus the list/describe calls inventory uses to name and date resources (such as `acm:DescribeCertificate`, and `kms:ListAliases` with `kms:DescribeKey` to tell customer-managed KMS keys from AWS-managed ones), and trusts the payer account (the actual caller is gated by the Lambda's narrow `sts:AssumeRole` grant). Each member account must have Resource Explorer enabled (an index + default view) in the regions you want covered. Accounts that can't be reached (role not yet deployed, or no Resource Explorer) show as a "not inventoried" banner rather than silently vanishing. Set `MANIFEST_MEMBER_ROLE=""` to disable and inventory only the dashboard's own account.
 
 ## Reaping marked resources
 **Mark for deletion** in the Inventory view only records intent in DynamoDB. It deletes

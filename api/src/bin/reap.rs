@@ -22,6 +22,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_resourceexplorer2::types::Resource;
 use aws_smithy_types::Document;
 use manifest_api::classify::classify;
+use manifest_api::kms::KeyRow;
 use manifest_api::registry::Registry;
 
 struct Row {
@@ -124,6 +125,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+
+    resolve_kms_keys(&shared, &reg, &mut rows).await;
 
     // 3. Decide what to do with each, and report.
     let found: HashSet<&str> = rows.iter().map(|r| r.arn.as_str()).collect();
@@ -416,6 +419,56 @@ async fn load_marked(
         }
     }
     Ok(out)
+}
+
+/// classify() files every KMS key as AWS-managed and protected, since a key's ARN
+/// can't say who manages it. Resolve the marked keys through KMS, as the dashboard
+/// does: a customer-managed key then reports as a type the reaper can't delete rather
+/// than as protected, and a key that's gone or scheduled for deletion drops out, so it
+/// reports as a stale mark.
+async fn resolve_kms_keys(shared: &aws_config::SdkConfig, reg: &Registry, rows: &mut Vec<Row>) {
+    let mut by_region: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if r.rtype == "kms:key" {
+            by_region.entry(r.region.clone()).or_default().push(i);
+        }
+    }
+    let mut hidden: HashSet<usize> = HashSet::new();
+    for (region, idx) in &by_region {
+        let kms = aws_sdk_kms::Client::from_conf(
+            aws_sdk_kms::config::Builder::from(shared)
+                .region(aws_sdk_kms::config::Region::new(region.clone()))
+                .build(),
+        );
+        let keys: Vec<(&str, Option<&str>)> = idx
+            .iter()
+            .map(|&i| (rows[i].arn.rsplit('/').next().unwrap_or_default(), rows[i].stack.as_deref()))
+            .collect();
+        let resolved = match manifest_api::kms::resolve_keys(&kms, &keys, reg).await {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                println!("kms:ListAliases failed in {region} ({e}); its keys stay protected");
+                continue;
+            }
+        };
+        for (&i, row) in idx.iter().zip(resolved) {
+            match row {
+                KeyRow::Show { name, class } => {
+                    rows[i].name = name;
+                    rows[i].protected = class.protected;
+                }
+                KeyRow::Hide => {
+                    hidden.insert(i);
+                }
+            }
+        }
+    }
+    let mut i = 0;
+    rows.retain(|_| {
+        let keep = !hidden.contains(&i);
+        i += 1;
+        keep
+    });
 }
 
 fn row_from(r: &Resource, reg: &Registry) -> Row {

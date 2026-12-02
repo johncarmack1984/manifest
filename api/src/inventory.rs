@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aws_sdk_resourceexplorer2::types::Resource;
 use aws_smithy_types::Document;
@@ -10,6 +11,7 @@ use axum::{
 use serde_json::{json, Value};
 
 use manifest_api::classify::classify;
+use manifest_api::kms::KeyRow;
 use manifest_api::registry::Registry;
 
 use crate::auth::AuthUser;
@@ -21,13 +23,13 @@ pub async fn handler(
     Query(q): Query<Refresh>,
 ) -> Result<Json<Value>, StatusCode> {
     if !q.requested() {
-        if let Some(v) = crate::cache_get(&s, "inventory:v5").await {
+        if let Some(v) = crate::cache_get(&s, "inventory:v6").await {
             return Ok(Json(v));
         }
     }
     match compute(&s).await {
         Ok(v) => {
-            crate::cache_put(&s, "inventory:v5", &v).await;
+            crate::cache_put(&s, "inventory:v6", &v).await;
             Ok(Json(v))
         }
         Err(e) => {
@@ -505,6 +507,91 @@ async fn global_names(s: &AppState) -> std::collections::HashMap<String, String>
     out
 }
 
+/// classify() files every KMS key as AWS-managed, since a key's ARN can't say who
+/// manages it. Resolve each account and region's keys through KMS: customer-managed
+/// keys ($1/month each) re-classify like any other resource, so a forgotten key
+/// surfaces as unclaimed instead of hiding as plumbing, and keys that are gone or
+/// scheduled for deletion drop out. Where KMS is denied (a member role deployed
+/// before its grant), that region's keys keep the AWS-managed default.
+async fn resolve_kms_keys(s: &AppState, registry: &Registry, resources: &mut Vec<Value>) {
+    let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (i, r) in resources.iter().enumerate() {
+        if r["type"] == "kms:key" {
+            let field = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+            groups.entry((field("account"), field("region"))).or_default().push(i);
+        }
+    }
+
+    // One config per account, so a member's role is assumed once for all its regions.
+    let mut cfgs: HashMap<&str, aws_config::SdkConfig> = HashMap::new();
+    for (account, _) in groups.keys() {
+        if let Entry::Vacant(slot) = cfgs.entry(account.as_str()) {
+            let cfg = if *account == s.0.cfg.account_id {
+                s.0.shared.clone()
+            } else {
+                member_cfg(s, account).await
+            };
+            slot.insert(cfg);
+        }
+    }
+
+    // Every account and region at once: this runs inside the request on a cache miss,
+    // under the API Lambda's timeout.
+    let lookups = groups.iter().map(|((account, region), idx)| {
+        let kms = aws_sdk_kms::Client::from_conf(
+            aws_sdk_kms::config::Builder::from(&cfgs[account.as_str()])
+                .region(aws_config::Region::new(region.clone()))
+                .build(),
+        );
+        let owned: Vec<(String, Option<String>)> = idx
+            .iter()
+            .map(|&i| {
+                let arn = resources[i]["arn"].as_str().unwrap_or_default();
+                let key_id = arn.rsplit('/').next().unwrap_or_default().to_string();
+                (key_id, resources[i]["stack"].as_str().map(str::to_string))
+            })
+            .collect();
+        async move {
+            let keys: Vec<(&str, Option<&str>)> =
+                owned.iter().map(|(k, st)| (k.as_str(), st.as_deref())).collect();
+            manifest_api::kms::resolve_keys(&kms, &keys, registry).await
+        }
+    });
+    let outcomes = futures::future::join_all(lookups).await;
+
+    let mut hidden: HashSet<usize> = HashSet::new();
+    for (((account, region), idx), outcome) in groups.iter().zip(outcomes) {
+        let rows = match outcome {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("kms:ListAliases unavailable in {account}/{region}: {e}");
+                continue;
+            }
+        };
+        for (&i, row) in idx.iter().zip(rows) {
+            match row {
+                KeyRow::Show { name, class } => {
+                    let r = &mut resources[i];
+                    r["name"] = json!(name);
+                    r["category"] = json!(class.category.as_str());
+                    r["app"] = json!(class.app);
+                    r["protected"] = json!(class.protected);
+                    r["reason"] = json!(class.reason);
+                }
+                KeyRow::Hide => {
+                    hidden.insert(i);
+                }
+            }
+        }
+    }
+    let mut i = 0;
+    resources.retain(|_| {
+        let keep = !hidden.contains(&i);
+        i += 1;
+        keep
+    });
+}
+
 async fn compute(s: &AppState) -> Res<Value> {
     let registry = Registry::from_dynamo(&s.0.ddb, &s.0.cfg.cache_table).await;
     let regions = scan_regions(&s.0.cfg.indexed_regions);
@@ -578,6 +665,9 @@ async fn compute(s: &AppState) -> Res<Value> {
             r["reason"] = json!(c.reason);
         }
     }
+
+    // 2.6 Tell customer-managed KMS keys from AWS-managed ones by their aliases.
+    resolve_kms_keys(s, &registry, &mut resources).await;
 
     // 3. Apply durable operator state: a manual classification override wins over
     //    inference, and a deletion mark is surfaced for the UI / reaper.
