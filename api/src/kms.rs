@@ -5,21 +5,29 @@
 //! DescribeKey, because Resource Explorer's index can outlive a deleted key, and a key
 //! scheduled for deletion keeps its aliases though it no longer bills.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use aws_sdk_kms::error::ProvideErrorMetadata;
 use aws_sdk_kms::types::{KeyManagerType, KeyState};
 
 use crate::classify::{classify, classify_owned, Classification};
 use crate::registry::Registry;
 
-/// What to do with one KMS key that Resource Explorer listed.
+/// One KMS key that Resource Explorer listed: its ARN and owning stack, if any.
+pub struct ListedKey<'a> {
+    pub arn: &'a str,
+    pub stack: Option<&'a str>,
+}
+
+/// What to do with one listed key.
 #[derive(Debug)]
 pub enum KeyRow {
     /// Show the key under this name, classified like this.
     Show { name: String, class: Classification },
-    /// Leave the key out: it no longer exists (a stale index record), or it's
-    /// scheduled for deletion, so it no longer bills and goes away on its own.
-    Hide,
+    /// Scheduled for deletion: it no longer bills, and goes away on its own.
+    Deleting,
+    /// It no longer exists: a stale Resource Explorer record.
+    Gone,
 }
 
 /// What KMS says about one key.
@@ -27,17 +35,82 @@ pub enum KeyRow {
 enum KeyStatus {
     AwsManaged,
     Customer,
-    /// Scheduled for deletion.
     Deleting,
-    /// DescribeKey can't find it.
     Gone,
+    /// DescribeKey failed for a reason that says nothing about the key.
+    Unknown,
 }
 
-/// Resolve the KMS keys Resource Explorer listed in one account and region, each
-/// given as (key id, owning stack), into one [`KeyRow`] per key, in order. Errs only
-/// when ListAliases fails (a role deployed before it was granted); the caller then
-/// keeps the AWS-managed default for that region's keys.
-pub async fn resolve_keys(
+/// Resolve listed keys across accounts and regions, all at once. Keys group by the
+/// account and region in their ARNs, and `cfg_for` gives an account's credentials.
+/// Returns (index into `keys`, row) for each key resolved. An account without
+/// credentials, or a region whose ListAliases fails (a role deployed before it was
+/// granted), is logged and skipped: its keys keep the AWS-managed default.
+pub async fn resolve(
+    keys: &[ListedKey<'_>],
+    cfg_for: impl Fn(&str) -> Option<aws_config::SdkConfig>,
+    reg: &Registry,
+) -> Vec<(usize, KeyRow)> {
+    let mut groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if let Some(place) = place(k.arn) {
+            groups.entry(place).or_default().push(i);
+        }
+    }
+
+    let mut lookups = Vec::new();
+    for ((account, region), idx) in groups {
+        let Some(cfg) = cfg_for(account) else {
+            tracing::warn!(
+                "no credentials for account {account}; its KMS keys in {region} stay AWS-managed"
+            );
+            continue;
+        };
+        let kms = aws_sdk_kms::Client::from_conf(
+            aws_sdk_kms::config::Builder::from(&cfg)
+                .region(aws_sdk_kms::config::Region::new(region.to_string()))
+                .build(),
+        );
+        lookups.push(async move {
+            let ids: Vec<(&str, Option<&str>)> = idx
+                .iter()
+                .map(|&i| (key_id(keys[i].arn), keys[i].stack))
+                .collect();
+            let rows: Vec<(usize, KeyRow)> = match resolve_region(&kms, &ids, reg).await {
+                Ok(rows) => idx.into_iter().zip(rows).collect(),
+                Err(e) => {
+                    tracing::warn!(
+                        "kms:ListAliases failed in {account}/{region} ({e}); its keys stay AWS-managed"
+                    );
+                    Vec::new()
+                }
+            };
+            rows
+        });
+    }
+    futures::future::join_all(lookups)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The (account, region) in a KMS key ARN: `arn:aws:kms:<region>:<account>:key/<id>`.
+fn place(arn: &str) -> Option<(&str, &str)> {
+    let mut parts = arn.split(':');
+    let region = parts.nth(3)?;
+    let account = parts.next()?;
+    Some((account, region))
+}
+
+/// The key id at the end of a KMS key ARN.
+fn key_id(arn: &str) -> &str {
+    arn.rsplit('/').next().unwrap_or(arn)
+}
+
+/// Resolve one account and region's keys, each given as (key id, owning stack), into
+/// one [`KeyRow`] per key, in order.
+async fn resolve_region(
     kms: &aws_sdk_kms::Client,
     keys: &[(&str, Option<&str>)],
     reg: &Registry,
@@ -75,8 +148,7 @@ async fn key_aliases(
 }
 
 /// A key with an `alias/aws/` alias is AWS-managed without asking. Any other key gets
-/// a DescribeKey; one whose key policy won't let us describe it is taken as a live
-/// customer-managed key, since every AWS-managed key carries its alias.
+/// a DescribeKey.
 async fn key_status(
     kms: &aws_sdk_kms::Client,
     key_id: &str,
@@ -101,8 +173,15 @@ async fn key_status(
         }
         Err(e) => {
             let e = aws_sdk_kms::Error::from(e);
-            tracing::warn!("kms:DescribeKey {key_id} failed ({e}); taking it as customer-managed");
-            KeyStatus::Customer
+            if e.code() == Some("AccessDeniedException") {
+                // A key policy that shuts us out still belongs to a live key, and every
+                // AWS-managed key carries its alias, so this one is the account's own.
+                KeyStatus::Customer
+            } else {
+                // Throttling or a timeout says nothing about the key: keep the default.
+                tracing::warn!("kms:DescribeKey {key_id} failed ({e}); it stays AWS-managed");
+                KeyStatus::Unknown
+            }
         }
     }
 }
@@ -132,9 +211,10 @@ fn aws_alias<'a>(key_id: &str, aliases: &'a HashMap<String, Vec<String>>) -> Opt
 }
 
 /// The row for one key, given its region's aliases and what KMS says about it. An
-/// AWS-managed key shows its `aws/<service>` alias and stays AWS-managed. A
-/// customer-managed key shows its first alias (or its id when it has none) and
-/// classifies like any other resource: by owning stack, then name, else unclaimed.
+/// AWS-managed key shows its `aws/<service>` alias and stays AWS-managed, as does a
+/// key whose status is unknown. A customer-managed key shows its first alias (or its
+/// id when it has none) and classifies like any other resource: by owning stack, then
+/// name, else unclaimed.
 fn key_row(
     key_id: &str,
     aliases: &HashMap<String, Vec<String>>,
@@ -148,17 +228,21 @@ fn key_row(
             |a| a.trim_start_matches("alias/").to_string(),
         )
     };
+    let first = aliases
+        .get(key_id)
+        .and_then(|v| v.first())
+        .map(String::as_str);
     match status {
-        KeyStatus::Gone | KeyStatus::Deleting => KeyRow::Hide,
-        KeyStatus::AwsManaged => {
-            let name = shown(aws_alias(key_id, aliases));
-            let class = classify(&name, "kms:key", "kms", stack, reg);
+        KeyStatus::Gone => KeyRow::Gone,
+        KeyStatus::Deleting => KeyRow::Deleting,
+        KeyStatus::Customer => {
+            let name = shown(first);
+            let class = classify_owned(&name, "kms:key", stack, reg);
             KeyRow::Show { name, class }
         }
-        KeyStatus::Customer => {
-            let first = aliases.get(key_id).and_then(|v| v.first());
-            let name = shown(first.map(String::as_str));
-            let class = classify_owned(&name, "kms:key", stack, reg);
+        KeyStatus::AwsManaged | KeyStatus::Unknown => {
+            let name = shown(aws_alias(key_id, aliases).or(first));
+            let class = classify(&name, "kms:key", "kms", stack, reg);
             KeyRow::Show { name, class }
         }
     }
@@ -193,7 +277,7 @@ mod tests {
     fn shown(row: KeyRow) -> (String, Classification) {
         match row {
             KeyRow::Show { name, class } => (name, class),
-            KeyRow::Hide => panic!("expected the key to be shown"),
+            other => panic!("expected the key to be shown, got {other:?}"),
         }
     }
 
@@ -250,16 +334,24 @@ mod tests {
     }
 
     #[test]
-    fn gone_and_deleting_keys_are_hidden() {
+    fn gone_and_deleting_keys_are_told_apart() {
         // A deleted key Resource Explorer still lists, and a key scheduled for deletion
-        // that keeps its alias: neither bills, so neither is flagged.
+        // that keeps its alias: neither bills, and callers report them differently.
         let a = aliases(&[("k5", "alias/orrery-old")]);
-        for status in [KeyStatus::Gone, KeyStatus::Deleting] {
-            assert!(matches!(
-                key_row("k5", &a, status, None, &registry()),
-                KeyRow::Hide
-            ));
-        }
+        let gone = key_row("k5", &a, KeyStatus::Gone, None, &registry());
+        let deleting = key_row("k5", &a, KeyStatus::Deleting, None, &registry());
+        assert!(matches!(gone, KeyRow::Gone));
+        assert!(matches!(deleting, KeyRow::Deleting));
+    }
+
+    #[test]
+    fn unknown_status_keeps_the_aws_managed_default() {
+        // A throttled or timed-out DescribeKey must not turn a stale record into a
+        // billing customer key.
+        let a = aliases(&[("k6", "alias/orrery-maybe")]);
+        let (name, c) = shown(key_row("k6", &a, KeyStatus::Unknown, None, &registry()));
+        assert_eq!(name, "orrery-maybe");
+        assert_eq!(c.category, Category::AwsManaged);
     }
 
     #[test]
@@ -293,5 +385,13 @@ mod tests {
                 "{manager:?} {state:?}"
             );
         }
+    }
+
+    #[test]
+    fn arns_give_account_region_and_key_id() {
+        let arn = "arn:aws:kms:us-west-1:735853783919:key/4965c82e-e013-40bd-a266-96549b0a9c5a";
+        assert_eq!(place(arn), Some(("735853783919", "us-west-1")));
+        assert_eq!(key_id(arn), "4965c82e-e013-40bd-a266-96549b0a9c5a");
+        assert_eq!(place("not-an-arn"), None);
     }
 }

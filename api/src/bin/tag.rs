@@ -3,8 +3,8 @@
 //! Dry-run by default — prints the category summary, the per-app grouping, the
 //! orphan candidates, and the exact tag plan. Pass `--apply` to write the tags
 //! (`app=<repo>`, `manifest:category=<category>`) where the API allows. AWS-managed
-//! resources are left untagged: they're AWS's plumbing, and the APIs refuse tags on
-//! much of it.
+//! KMS keys and service-linked roles stay out of the plan, since AWS refuses tags on
+//! both.
 //!
 //! Runs with YOUR credentials — deliberately NOT the Lambda role, so the hosted
 //! dashboard never holds write/tag permissions. Reads MANIFEST_RESOURCE_EXPLORER_VIEW_ARN
@@ -16,7 +16,7 @@ use aws_config::BehaviorVersion;
 use aws_sdk_resourceexplorer2::types::Resource;
 use aws_smithy_types::Document;
 use manifest_api::classify::{classify, Category};
-use manifest_api::kms::KeyRow;
+use manifest_api::kms::{KeyRow, ListedKey};
 use manifest_api::registry::Registry;
 
 struct Row {
@@ -44,6 +44,13 @@ impl Row {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Warnings from the shared code (registry fallback, KMS lookups) go to stderr.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let apply = std::env::args().any(|a| a == "--apply");
     let shared = aws_config::load_defaults(BehaviorVersion::latest()).await;
     let re = aws_sdk_resourceexplorer2::Client::new(&shared);
@@ -104,47 +111,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// classify() files every KMS key as AWS-managed, since a key's ARN can't say who
-/// manages it. Resolve each region's keys through KMS, as the dashboard does: a
-/// customer-managed key re-classifies like any other resource instead of passing as
-/// AWS plumbing, and keys that are gone or scheduled for deletion drop out.
+/// manages it. Resolve the keys through KMS, as the dashboard does: a customer-managed
+/// key re-classifies like any other resource instead of passing as AWS plumbing, and
+/// keys that are gone or scheduled for deletion drop out.
 async fn resolve_kms_keys(shared: &aws_config::SdkConfig, reg: &Registry, rows: &mut Vec<Row>) {
-    let mut by_region: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, r) in rows.iter().enumerate() {
-        if r.rtype == "kms:key" {
-            by_region.entry(r.region.clone()).or_default().push(i);
-        }
-    }
+    let kms_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.rtype == "kms:key")
+        .map(|(i, _)| i)
+        .collect();
+    let keys: Vec<ListedKey> = kms_rows
+        .iter()
+        .map(|&i| ListedKey { arn: &rows[i].arn, stack: rows[i].stack.as_deref() })
+        .collect();
+    let resolved = manifest_api::kms::resolve(&keys, |_| Some(shared.clone()), reg).await;
+
     let mut hidden: HashSet<usize> = HashSet::new();
-    for (region, idx) in &by_region {
-        let kms = aws_sdk_kms::Client::from_conf(
-            aws_sdk_kms::config::Builder::from(shared)
-                .region(aws_sdk_kms::config::Region::new(region.clone()))
-                .build(),
-        );
-        let keys: Vec<(&str, Option<&str>)> = idx
-            .iter()
-            .map(|&i| (rows[i].arn.rsplit('/').next().unwrap_or_default(), rows[i].stack.as_deref()))
-            .collect();
-        let resolved = match manifest_api::kms::resolve_keys(&kms, &keys, reg).await {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                println!("kms:ListAliases failed in {region} ({e}); its keys stay AWS-managed");
-                continue;
+    for (k, row) in resolved {
+        let i = kms_rows[k];
+        match row {
+            KeyRow::Show { name, class } => {
+                let r = &mut rows[i];
+                r.name = name;
+                r.category = class.category;
+                r.app = class.app;
+                r.protected = class.protected;
+                r.reason = class.reason;
             }
-        };
-        for (&i, row) in idx.iter().zip(resolved) {
-            match row {
-                KeyRow::Show { name, class } => {
-                    let r = &mut rows[i];
-                    r.name = name;
-                    r.category = class.category;
-                    r.app = class.app;
-                    r.protected = class.protected;
-                    r.reason = class.reason;
-                }
-                KeyRow::Hide => {
-                    hidden.insert(i);
-                }
+            KeyRow::Deleting | KeyRow::Gone => {
+                hidden.insert(i);
             }
         }
     }
@@ -250,6 +246,17 @@ fn report(rows: &[Row]) {
 
     let protected = rows.iter().filter(|r| r.protected).count();
     println!("\n{protected} resources flagged protected (never orphaned/deletable).");
+    let refused = rows.iter().filter(|r| untaggable(r)).count();
+    println!(
+        "{refused} AWS-managed KMS keys and service-linked roles stay out of the tag plan (AWS refuses tags on them)."
+    );
+}
+
+/// AWS refuses tags on AWS-managed KMS keys and on service-linked roles, so neither
+/// goes into the tag plan.
+fn untaggable(r: &Row) -> bool {
+    (r.rtype == "kms:key" && r.category == Category::AwsManaged)
+        || (r.rtype == "iam:role" && r.name.to_ascii_lowercase().starts_with("awsservicerolefor"))
 }
 
 /// Resource ARNs to tag, grouped by (region, tag set).
@@ -260,14 +267,7 @@ async fn apply_tags(shared: &aws_config::SdkConfig, rows: &[Row]) -> Result<(), 
 
     // Group by (region, identical tag set) — TagResources applies one tag set per call.
     let mut groups: TagPlan = BTreeMap::new();
-    let mut managed = 0usize;
-    for r in rows {
-        // AWS's own plumbing: nothing to attribute, and the APIs refuse tags on much
-        // of it (AWS-managed KMS keys, service-linked roles).
-        if r.category == Category::AwsManaged {
-            managed += 1;
-            continue;
-        }
+    for r in rows.iter().filter(|r| !untaggable(r)) {
         groups.entry((r.region.clone(), r.tags())).or_default().push(r.arn.clone());
     }
 
@@ -306,9 +306,6 @@ async fn apply_tags(shared: &aws_config::SdkConfig, rows: &[Row]) -> Result<(), 
             }
         }
     }
-    println!(
-        "\nApplied tags to {tagged} resources; {failed} skipped (untaggable type or error); \
-         {managed} AWS-managed left untagged."
-    );
+    println!("\nApplied tags to {tagged} resources; {failed} skipped (untaggable type or error).");
     Ok(())
 }

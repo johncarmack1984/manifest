@@ -41,7 +41,7 @@ pub struct Classification {
 /// delete via a dashboard. Filtered from the orphan view; never flagged.
 const AWS_MANAGED_TYPES: &[&str] = &[
     // A key's ARN can't say who manages it, so keys default to AWS-managed here.
-    // `kms::resolve_keys` re-classifies the customer-managed ones ($1/month each)
+    // `kms::resolve` re-classifies the customer-managed ones ($1/month each)
     // once KMS has said which they are.
     "kms:key",
     "ec2:vpc",

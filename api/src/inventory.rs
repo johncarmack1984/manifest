@@ -1,5 +1,4 @@
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use aws_sdk_resourceexplorer2::types::Resource;
 use aws_smithy_types::Document;
@@ -11,7 +10,7 @@ use axum::{
 use serde_json::{json, Value};
 
 use manifest_api::classify::classify;
-use manifest_api::kms::KeyRow;
+use manifest_api::kms::{KeyRow, ListedKey};
 use manifest_api::registry::Registry;
 
 use crate::auth::AuthUser;
@@ -105,6 +104,12 @@ fn scan_regions(cfg_regions: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The account a sweep stamps on each row it finds.
+struct Owner<'a> {
+    id: &'a str,
+    name: &'a str,
+}
+
 /// Search one region (or "global") through `re`, classify each resource, and append
 /// it to `out` stamped with its owning account. `view_arn` is the manifest-owned
 /// aggregator view for the local account; member accounts pass `None` to use that
@@ -115,8 +120,7 @@ async fn scan_region(
     view_arn: Option<&str>,
     region: &str,
     registry: &Registry,
-    account_id: &str,
-    account_name: &str,
+    owner: &Owner<'_>,
     out: &mut Vec<Value>,
 ) -> Res<()> {
     let query = format!("region:{region}");
@@ -162,8 +166,8 @@ async fn scan_region(
                 "app": c.app,
                 "protected": c.protected,
                 "reason": c.reason,
-                "account": account_id,
-                "accountName": account_name,
+                "account": owner.id,
+                "accountName": owner.name,
                 "stack": stack,
                 "lastReported": last_reported,
             }));
@@ -208,11 +212,6 @@ async fn list_member_accounts(
     Ok(out)
 }
 
-/// Inventory one member account: assume its read role, then sweep each region with
-/// credentials scoped to that account. Member accounts have no shared aggregator, so
-/// every region is queried against its own index + default view; regions without an
-/// index simply error and are skipped. Returns Err only if no region was queryable
-/// (assume-role denied, or Resource Explorer not enabled), so the account is flagged.
 /// An SdkConfig carrying the member account's assumed read role (a single STS
 /// call, then cached by the provider); per-region clients derive from it with the
 /// region overridden.
@@ -230,16 +229,18 @@ async fn member_cfg(s: &AppState, account_id: &str) -> aws_config::SdkConfig {
         .await
 }
 
+/// Inventory one member account: sweep each region with its assumed read role
+/// (`member_cfg`). Member accounts have no shared aggregator, so every region is
+/// queried against its own index + default view; regions without an index simply
+/// error and are skipped. Returns Err only if no region was queryable (assume-role
+/// denied, or Resource Explorer not enabled), so the account is flagged.
 async fn scan_member(
-    s: &AppState,
+    member_cfg: &aws_config::SdkConfig,
     registry: &Registry,
     regions: &[String],
-    account_id: &str,
-    account_name: &str,
+    owner: &Owner<'_>,
     out: &mut Vec<Value>,
 ) -> Res<()> {
-    let member_cfg = member_cfg(s, account_id).await;
-
     let mut queried_any = false;
     let mut last_err: Option<String> = None;
     for region in regions {
@@ -248,12 +249,12 @@ async fn scan_member(
         let endpoint = if region == "global" { "us-east-1" } else { region.as_str() };
         let r = aws_config::Region::new(endpoint.to_string());
         let re = aws_sdk_resourceexplorer2::Client::from_conf(
-            aws_sdk_resourceexplorer2::config::Builder::from(&member_cfg).region(r.clone()).build(),
+            aws_sdk_resourceexplorer2::config::Builder::from(member_cfg).region(r.clone()).build(),
         );
         let acm = aws_sdk_acm::Client::from_conf(
-            aws_sdk_acm::config::Builder::from(&member_cfg).region(r).build(),
+            aws_sdk_acm::config::Builder::from(member_cfg).region(r).build(),
         );
-        match scan_region(&re, &acm, None, region, registry, account_id, account_name, out).await {
+        match scan_region(&re, &acm, None, region, registry, owner, out).await {
             Ok(()) => queried_any = true,
             Err(e) => last_err = Some(e.to_string()),
         }
@@ -507,89 +508,73 @@ async fn global_names(s: &AppState) -> std::collections::HashMap<String, String>
     out
 }
 
+/// How long the KMS lookups may take. They run inside the request on a cache miss,
+/// after the sweeps and under the API Lambda's 30 s timeout; past this, keys keep the
+/// AWS-managed default rather than costing the whole refresh.
+const KMS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// classify() files every KMS key as AWS-managed, since a key's ARN can't say who
-/// manages it. Resolve each account and region's keys through KMS: customer-managed
-/// keys ($1/month each) re-classify like any other resource, so a forgotten key
-/// surfaces as unclaimed instead of hiding as plumbing, and keys that are gone or
-/// scheduled for deletion drop out. Where KMS is denied (a member role deployed
-/// before its grant), that region's keys keep the AWS-managed default.
-async fn resolve_kms_keys(s: &AppState, registry: &Registry, resources: &mut Vec<Value>) {
-    let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
-    for (i, r) in resources.iter().enumerate() {
-        if r["type"] == "kms:key" {
-            let field = |k: &str| r[k].as_str().unwrap_or_default().to_string();
-            groups.entry((field("account"), field("region"))).or_default().push(i);
+/// manages it. Resolve the keys through KMS, using the credentials the sweeps already
+/// built: customer-managed keys ($1/month each) re-classify like any other resource,
+/// so a forgotten key surfaces as unclaimed instead of hiding as plumbing. Returns the
+/// keys that are gone or scheduled for deletion, by ARN, with why, for the caller to
+/// drop once operator state is applied.
+async fn resolve_kms_keys(
+    s: &AppState,
+    registry: &Registry,
+    member_cfgs: &HashMap<String, aws_config::SdkConfig>,
+    resources: &mut [Value],
+) -> HashMap<String, &'static str> {
+    let rows: Vec<usize> = resources
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["type"] == "kms:key")
+        .map(|(i, _)| i)
+        .collect();
+    let keys: Vec<ListedKey> = rows
+        .iter()
+        .map(|&i| ListedKey {
+            arn: resources[i]["arn"].as_str().unwrap_or_default(),
+            stack: resources[i]["stack"].as_str(),
+        })
+        .collect();
+    let cfg_for = |account: &str| {
+        if account == s.0.cfg.account_id {
+            Some(s.0.shared.clone())
+        } else {
+            member_cfgs.get(account).cloned()
         }
-    }
+    };
+    let lookup = manifest_api::kms::resolve(&keys, cfg_for, registry);
+    let Ok(resolved) = tokio::time::timeout(KMS_DEADLINE, lookup).await else {
+        tracing::warn!("KMS lookups ran past {KMS_DEADLINE:?}; keys stay AWS-managed");
+        return HashMap::new();
+    };
 
-    // One config per account, so a member's role is assumed once for all its regions.
-    let mut cfgs: HashMap<&str, aws_config::SdkConfig> = HashMap::new();
-    for (account, _) in groups.keys() {
-        if let Entry::Vacant(slot) = cfgs.entry(account.as_str()) {
-            let cfg = if *account == s.0.cfg.account_id {
-                s.0.shared.clone()
-            } else {
-                member_cfg(s, account).await
-            };
-            slot.insert(cfg);
-        }
-    }
-
-    // Every account and region at once: this runs inside the request on a cache miss,
-    // under the API Lambda's timeout.
-    let lookups = groups.iter().map(|((account, region), idx)| {
-        let kms = aws_sdk_kms::Client::from_conf(
-            aws_sdk_kms::config::Builder::from(&cfgs[account.as_str()])
-                .region(aws_config::Region::new(region.clone()))
-                .build(),
-        );
-        let owned: Vec<(String, Option<String>)> = idx
-            .iter()
-            .map(|&i| {
-                let arn = resources[i]["arn"].as_str().unwrap_or_default();
-                let key_id = arn.rsplit('/').next().unwrap_or_default().to_string();
-                (key_id, resources[i]["stack"].as_str().map(str::to_string))
-            })
-            .collect();
-        async move {
-            let keys: Vec<(&str, Option<&str>)> =
-                owned.iter().map(|(k, st)| (k.as_str(), st.as_deref())).collect();
-            manifest_api::kms::resolve_keys(&kms, &keys, registry).await
-        }
-    });
-    let outcomes = futures::future::join_all(lookups).await;
-
-    let mut hidden: HashSet<usize> = HashSet::new();
-    for (((account, region), idx), outcome) in groups.iter().zip(outcomes) {
-        let rows = match outcome {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!("kms:ListAliases unavailable in {account}/{region}: {e}");
-                continue;
+    let mut hidden = HashMap::new();
+    for (k, row) in resolved {
+        let r = &mut resources[rows[k]];
+        match row {
+            KeyRow::Show { name, class } => {
+                r["name"] = json!(name);
+                r["category"] = json!(class.category.as_str());
+                r["app"] = json!(class.app);
+                r["protected"] = json!(class.protected);
+                r["reason"] = json!(class.reason);
             }
-        };
-        for (&i, row) in idx.iter().zip(rows) {
-            match row {
-                KeyRow::Show { name, class } => {
-                    let r = &mut resources[i];
-                    r["name"] = json!(name);
-                    r["category"] = json!(class.category.as_str());
-                    r["app"] = json!(class.app);
-                    r["protected"] = json!(class.protected);
-                    r["reason"] = json!(class.reason);
-                }
-                KeyRow::Hide => {
-                    hidden.insert(i);
-                }
+            KeyRow::Deleting => {
+                hidden.insert(arn_of(r), "KMS key scheduled for deletion");
+            }
+            KeyRow::Gone => {
+                hidden.insert(arn_of(r), "KMS key no longer exists");
             }
         }
     }
-    let mut i = 0;
-    resources.retain(|_| {
-        let keep = !hidden.contains(&i);
-        i += 1;
-        keep
-    });
+    hidden
+}
+
+fn arn_of(r: &Value) -> String {
+    r["arn"].as_str().unwrap_or_default().to_string()
 }
 
 async fn compute(s: &AppState) -> Res<Value> {
@@ -603,6 +588,7 @@ async fn compute(s: &AppState) -> Res<Value> {
     // 1. The account manifest runs in, via its own manifest-owned aggregator view.
     //    ACM is regional, so certificates need a client in THEIR region — a fixed
     //    one resolves only its own region's cert domains and leaves the rest UUIDs.
+    let local = Owner { id: &s.0.cfg.account_id, name: "this account" };
     for region in &regions {
         let endpoint = if region == "global" { "us-east-1" } else { region.as_str() };
         let acm = aws_sdk_acm::Client::from_conf(
@@ -616,8 +602,7 @@ async fn compute(s: &AppState) -> Res<Value> {
             Some(&s.0.cfg.view_arn),
             region,
             &registry,
-            &s.0.cfg.account_id,
-            "this account",
+            &local,
             &mut resources,
         )
         .await?;
@@ -625,18 +610,21 @@ async fn compute(s: &AppState) -> Res<Value> {
 
     // 2. Other org member accounts. Inventory (unlike org-wide cost) is per-account,
     //    so each needs an assumed read role; configure MEMBER_INVENTORY_ROLE to enable.
+    //    Each account's config is kept for the KMS step, so its role is assumed once.
+    let mut member_cfgs: HashMap<String, aws_config::SdkConfig> = HashMap::new();
     if !s.0.cfg.member_role.is_empty() {
         match list_member_accounts(&s.0.org, &s.0.cfg.account_id).await {
             Ok(accounts) => {
                 for (id, name) in accounts {
-                    if let Err(e) =
-                        scan_member(s, &registry, &regions, &id, &name, &mut resources).await
-                    {
+                    let cfg = member_cfg(s, &id).await;
+                    let owner = Owner { id: &id, name: &name };
+                    if let Err(e) = scan_member(&cfg, &registry, &regions, &owner, &mut resources).await {
                         tracing::warn!("member account {id} ({name}) not indexed: {e}");
                         not_indexed.push(json!({
                             "account": id, "accountName": name, "reason": e.to_string(),
                         }));
                     }
+                    member_cfgs.insert(id, cfg);
                 }
             }
             Err(e) => tracing::info!("not enumerating member accounts ({e}); this account only"),
@@ -666,8 +654,8 @@ async fn compute(s: &AppState) -> Res<Value> {
         }
     }
 
-    // 2.6 Tell customer-managed KMS keys from AWS-managed ones by their aliases.
-    resolve_kms_keys(s, &registry, &mut resources).await;
+    // 2.6 Tell customer-managed KMS keys from AWS-managed ones.
+    let kms_hidden = resolve_kms_keys(s, &registry, &member_cfgs, &mut resources).await;
 
     // 3. Apply durable operator state: a manual classification override wins over
     //    inference, and a deletion mark is surfaced for the UI / reaper.
@@ -691,6 +679,22 @@ async fn compute(s: &AppState) -> Res<Value> {
                 r["mark"] = json!(mark);
             }
         }
+    }
+
+    // 3.5 KMS keys that are gone or scheduled for deletion drop out, unless the
+    //     operator marked or reassigned one: it stays, so the mark can be seen and
+    //     cleared.
+    if !kms_hidden.is_empty() {
+        resources.retain_mut(|r| {
+            let Some(why) = kms_hidden.get(r["arn"].as_str().unwrap_or_default()) else {
+                return true;
+            };
+            let kept = r.get("mark").is_some() || r.get("override").is_some();
+            if kept {
+                r["reason"] = json!(why);
+            }
+            kept
+        });
     }
 
     // 4. Per-resource cost estimates (best-effort; blank column when not opted in).
