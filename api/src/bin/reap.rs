@@ -22,6 +22,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_resourceexplorer2::types::Resource;
 use aws_smithy_types::Document;
 use manifest_api::classify::classify;
+use manifest_api::kms::{KeyRow, ListedKey};
 use manifest_api::registry::Registry;
 
 struct Row {
@@ -32,9 +33,13 @@ struct Row {
     protected: bool,
     /// Owning CloudFormation/CDK stack, if any (from the aws:cloudformation:stack-name tag).
     stack: Option<String>,
+    /// A KMS key already scheduled for deletion.
+    scheduled: bool,
 }
 
 enum Disposition {
+    /// A KMS key already scheduled for deletion — it goes away on its own.
+    Scheduled,
     /// Standalone, supported type — safe for the reaper to delete.
     Delete,
     /// Owned by a CloudFormation/CDK stack; destroy the stack via its IaC instead.
@@ -47,6 +52,13 @@ enum Disposition {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Warnings from the shared code (registry fallback, KMS lookups) go to stderr.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let args: Vec<String> = std::env::args().collect();
     let apply = args.iter().any(|a| a == "--apply");
     let yes = args.iter().any(|a| a == "--yes");
@@ -125,6 +137,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    resolve_kms_keys(&shared, &reg, &mut rows).await;
+
     // 3. Decide what to do with each, and report.
     let found: HashSet<&str> = rows.iter().map(|r| r.arn.as_str()).collect();
     let missing: Vec<&String> = marked.iter().filter(|a| !found.contains(a.as_str())).collect();
@@ -132,8 +146,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut to_delete: Vec<&Row> = Vec::new();
     let mut refused: Vec<(&Row, String)> = Vec::new();
     let mut unsupported: Vec<&Row> = Vec::new();
+    let mut scheduled: Vec<&Row> = Vec::new();
     for r in &rows {
         match disposition(r) {
+            Disposition::Scheduled => scheduled.push(r),
             Disposition::Delete => to_delete.push(r),
             Disposition::RefuseStack(s) => refused.push((r, format!("owned by stack '{s}' — destroy it via its IaC"))),
             Disposition::RefuseProtected => refused.push((r, "protected".into())),
@@ -159,6 +175,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !unsupported.is_empty() {
         println!("SKIPPED ({}) — the reaper can't delete these types; use the console:", unsupported.len());
         for r in &unsupported {
+            println!("  [{:<10}] {:<50} {}", r.region, r.name, r.rtype);
+        }
+        println!();
+    }
+    if !scheduled.is_empty() {
+        println!("ALREADY SCHEDULED ({}) — KMS keys pending deletion; they go away on their own:", scheduled.len());
+        for r in &scheduled {
             println!("  [{:<10}] {:<50} {}", r.region, r.name, r.rtype);
         }
         println!();
@@ -211,6 +234,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn disposition(r: &Row) -> Disposition {
+    if r.scheduled {
+        return Disposition::Scheduled;
+    }
     if r.protected {
         return Disposition::RefuseProtected;
     }
@@ -418,6 +444,46 @@ async fn load_marked(
     Ok(out)
 }
 
+/// classify() files every KMS key as AWS-managed and protected, since a key's ARN
+/// can't say who manages it. Resolve the marked keys through KMS, as the dashboard
+/// does: a customer-managed key then reports as a type the reaper can't delete rather
+/// than as protected, a key scheduled for deletion reports as such, and a key that no
+/// longer exists drops out, so it reports as a stale mark.
+async fn resolve_kms_keys(shared: &aws_config::SdkConfig, reg: &Registry, rows: &mut Vec<Row>) {
+    let kms_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.rtype == "kms:key")
+        .map(|(i, _)| i)
+        .collect();
+    let keys: Vec<ListedKey> = kms_rows
+        .iter()
+        .map(|&i| ListedKey { arn: &rows[i].arn, stack: rows[i].stack.as_deref() })
+        .collect();
+    let resolved = manifest_api::kms::resolve(&keys, |_| Some(shared.clone()), reg).await;
+
+    let mut gone: HashSet<usize> = HashSet::new();
+    for (k, row) in resolved {
+        let i = kms_rows[k];
+        match row {
+            KeyRow::Show { name, class } => {
+                rows[i].name = name;
+                rows[i].protected = class.protected;
+            }
+            KeyRow::Deleting => rows[i].scheduled = true,
+            KeyRow::Gone => {
+                gone.insert(i);
+            }
+        }
+    }
+    let mut i = 0;
+    rows.retain(|_| {
+        let keep = !gone.contains(&i);
+        i += 1;
+        keep
+    });
+}
+
 fn row_from(r: &Resource, reg: &Registry) -> Row {
     let arn = r.arn().unwrap_or_default().to_string();
     let rtype = r.resource_type().unwrap_or_default().to_string();
@@ -427,7 +493,7 @@ fn row_from(r: &Resource, reg: &Registry) -> Row {
     let tags = tags_of(r);
     let stack = tags.get("aws:cloudformation:stack-name").cloned();
     let c = classify(&name, &rtype, &service, stack.as_deref(), reg);
-    Row { arn, rtype, region, name, protected: c.protected, stack }
+    Row { arn, rtype, region, name, protected: c.protected, stack, scheduled: false }
 }
 
 fn tags_of(r: &Resource) -> BTreeMap<String, String> {

@@ -248,6 +248,16 @@ export class ManifestStack extends cdk.Stack {
         resources: ['*'],
       }),
     );
+    // KMS keys' ARNs can't tell a customer-managed key ($1/month) from an AWS-managed
+    // one; their aliases can (AWS-managed keys carry the reserved alias/aws/ prefix),
+    // and DescribeKey drops keys that are gone or scheduled for deletion.
+    fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'KmsKeyRead',
+        actions: ['kms:ListAliases', 'kms:DescribeKey'],
+        resources: ['*'],
+      }),
+    );
     // Best-effort "created on" lookups for the inventory's created column —
     // read-only describes across the types that expose a creation time.
     fn.addToRolePolicy(

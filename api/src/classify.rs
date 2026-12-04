@@ -40,6 +40,9 @@ pub struct Classification {
 /// AWS-managed defaults / plumbing / things that are dangerous or pointless to
 /// delete via a dashboard. Filtered from the orphan view; never flagged.
 const AWS_MANAGED_TYPES: &[&str] = &[
+    // A key's ARN can't say who manages it, so keys default to AWS-managed here.
+    // `kms::resolve` re-classifies the customer-managed ones ($1/month each)
+    // once KMS has said which they are.
     "kms:key",
     "ec2:vpc",
     "ec2:security-group",
@@ -173,6 +176,12 @@ pub fn classify(
         };
     }
 
+    classify_owned(name, rtype, stack, reg)
+}
+
+/// Steps 2-4 of [`classify`], for a resource already known to be the account's own
+/// rather than AWS plumbing, such as a KMS key that KMS reports as customer-managed.
+pub fn classify_owned(name: &str, rtype: &str, stack: Option<&str>, reg: &Registry) -> Classification {
     // 2. Tooling artifacts (by name, type, or owning tooling stack).
     if rtype == "resource-explorer-2:view"
         || TOOLING_MARKERS.iter().any(|m| name.contains(m))

@@ -11,7 +11,7 @@ path = "src/main.rs"
 lambda_http = "0.13"
 # The scheduled anomaly-alerting Lambda is a plain (non-HTTP) runtime handler.
 lambda_runtime = "0.13"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 
@@ -33,6 +33,8 @@ aws-sdk-resourcegroupstagging = { version = "1", default-features = false, featu
 # Global display names (distribution aliases, hosted-zone domains).
 aws-sdk-cloudfront = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-route53 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# Customer-managed vs AWS-managed KMS keys, read from their aliases.
+aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # "created on" lookups (types that expose a creation time).
 aws-sdk-ec2 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "default-https-client", "rt-tokio"] }

@@ -13,7 +13,8 @@ export interface ManifestMemberStackProps extends cdk.StackProps {
  * Deployed INTO each org member account (`just member-deploy` with that account's
  * credentials), NOT into the payer account. It creates the least-privilege role the
  * manifest Lambda assumes to read that account's inventory — read-only Resource
- * Explorer + ACM, nothing else.
+ * Explorer plus the list/describe calls below that name and date resources, nothing
+ * else.
  *
  * Prerequisite: the member account must have Resource Explorer enabled (an index +
  * default view) in each region you want covered. Cost stays org-wide via the payer's
@@ -55,6 +56,11 @@ export class ManifestMemberStack extends cdk.Stack {
             new iam.PolicyStatement({
               sid: 'GlobalNameRead',
               actions: ['cloudfront:ListDistributions', 'route53:ListHostedZones'],
+              resources: ['*'],
+            }),
+            new iam.PolicyStatement({
+              sid: 'KmsKeyRead',
+              actions: ['kms:ListAliases', 'kms:DescribeKey'],
               resources: ['*'],
             }),
             new iam.PolicyStatement({

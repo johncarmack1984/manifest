@@ -2,18 +2,21 @@
 //!
 //! Dry-run by default — prints the category summary, the per-app grouping, the
 //! orphan candidates, and the exact tag plan. Pass `--apply` to write the tags
-//! (`app=<repo>`, `manifest:category=<category>`) where the API allows.
+//! (`app=<repo>`, `manifest:category=<category>`) where the API allows. AWS-managed
+//! KMS keys and service-linked roles stay out of the plan, since AWS refuses tags on
+//! both.
 //!
 //! Runs with YOUR credentials — deliberately NOT the Lambda role, so the hosted
 //! dashboard never holds write/tag permissions. Reads MANIFEST_RESOURCE_EXPLORER_VIEW_ARN
 //! and MANIFEST_INDEXED_REGIONS from the environment.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aws_config::BehaviorVersion;
 use aws_sdk_resourceexplorer2::types::Resource;
 use aws_smithy_types::Document;
 use manifest_api::classify::{classify, Category};
+use manifest_api::kms::{KeyRow, ListedKey};
 use manifest_api::registry::Registry;
 
 struct Row {
@@ -21,6 +24,7 @@ struct Row {
     rtype: String,
     region: String,
     name: String,
+    stack: Option<String>,
     category: Category,
     app: Option<String>,
     protected: bool,
@@ -40,6 +44,13 @@ impl Row {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Warnings from the shared code (registry fallback, KMS lookups) go to stderr.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let apply = std::env::args().any(|a| a == "--apply");
     let shared = aws_config::load_defaults(BehaviorVersion::latest()).await;
     let re = aws_sdk_resourceexplorer2::Client::new(&shared);
@@ -81,6 +92,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    resolve_kms_keys(&shared, &reg, &mut rows).await;
+
     if std::env::var("DUMP").is_ok() {
         for r in &rows {
             println!("DUMP {} | {} | {} | {} | {:?}", r.name, r.rtype, r.region, r.category.as_str(), r.app);
@@ -97,6 +110,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// classify() files every KMS key as AWS-managed, since a key's ARN can't say who
+/// manages it. Resolve the keys through KMS, as the dashboard does: a customer-managed
+/// key re-classifies like any other resource instead of passing as AWS plumbing, and
+/// keys that are gone or scheduled for deletion drop out.
+async fn resolve_kms_keys(shared: &aws_config::SdkConfig, reg: &Registry, rows: &mut Vec<Row>) {
+    let kms_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.rtype == "kms:key")
+        .map(|(i, _)| i)
+        .collect();
+    let keys: Vec<ListedKey> = kms_rows
+        .iter()
+        .map(|&i| ListedKey { arn: &rows[i].arn, stack: rows[i].stack.as_deref() })
+        .collect();
+    let resolved = manifest_api::kms::resolve(&keys, |_| Some(shared.clone()), reg).await;
+
+    let mut hidden: HashSet<usize> = HashSet::new();
+    for (k, row) in resolved {
+        let i = kms_rows[k];
+        match row {
+            KeyRow::Show { name, class } => {
+                let r = &mut rows[i];
+                r.name = name;
+                r.category = class.category;
+                r.app = class.app;
+                r.protected = class.protected;
+                r.reason = class.reason;
+            }
+            KeyRow::Deleting | KeyRow::Gone => {
+                hidden.insert(i);
+            }
+        }
+    }
+    let mut i = 0;
+    rows.retain(|_| {
+        let keep = !hidden.contains(&i);
+        i += 1;
+        keep
+    });
+}
+
 fn row_from(r: &Resource, reg: &Registry) -> Row {
     let arn = r.arn().unwrap_or_default().to_string();
     let rtype = r.resource_type().unwrap_or_default().to_string();
@@ -111,6 +166,7 @@ fn row_from(r: &Resource, reg: &Registry) -> Row {
         rtype,
         region,
         name,
+        stack: stack.map(str::to_string),
         category: c.category,
         app: c.app,
         protected: c.protected,
@@ -190,14 +246,28 @@ fn report(rows: &[Row]) {
 
     let protected = rows.iter().filter(|r| r.protected).count();
     println!("\n{protected} resources flagged protected (never orphaned/deletable).");
+    let refused = rows.iter().filter(|r| untaggable(r)).count();
+    println!(
+        "{refused} AWS-managed KMS keys and service-linked roles stay out of the tag plan (AWS refuses tags on them)."
+    );
 }
+
+/// AWS refuses tags on AWS-managed KMS keys and on service-linked roles, so neither
+/// goes into the tag plan.
+fn untaggable(r: &Row) -> bool {
+    (r.rtype == "kms:key" && r.category == Category::AwsManaged)
+        || (r.rtype == "iam:role" && r.name.to_ascii_lowercase().starts_with("awsservicerolefor"))
+}
+
+/// Resource ARNs to tag, grouped by (region, tag set).
+type TagPlan = BTreeMap<(String, Vec<(String, String)>), Vec<String>>;
 
 async fn apply_tags(shared: &aws_config::SdkConfig, rows: &[Row]) -> Result<(), Box<dyn std::error::Error>> {
     use aws_sdk_resourcegroupstagging as tagging;
 
     // Group by (region, identical tag set) — TagResources applies one tag set per call.
-    let mut groups: BTreeMap<(String, Vec<(String, String)>), Vec<String>> = BTreeMap::new();
-    for r in rows {
+    let mut groups: TagPlan = BTreeMap::new();
+    for r in rows.iter().filter(|r| !untaggable(r)) {
         groups.entry((r.region.clone(), r.tags())).or_default().push(r.arn.clone());
     }
 

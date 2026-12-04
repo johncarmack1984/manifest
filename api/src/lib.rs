@@ -3,5 +3,6 @@
 
 pub mod anomaly;
 pub mod classify;
+pub mod kms;
 pub mod registry;
 pub mod tombstone;
